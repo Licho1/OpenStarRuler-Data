@@ -25,6 +25,7 @@ import influence;
 import traits;
 from gui import animate_time, animate_retarget;
 import void zoomTo(Object@) from "tabs.GalaxyTab";
+import void markOwnWarDeclaration(Empire@) from "notifications.notifications";
 
 from tabs.tabbar import ActiveTab, browseTab, newTab, switchToTab, findTab;
 from tabs.InfluenceVoteTab import createInfluenceVoteTab, InfluenceVoteTab;
@@ -1428,6 +1429,19 @@ class VoteBox : BaseGuiElement {
 		if(Hovered)
 			skin.draw(SS_SubtleGlow, SF_Normal, AbsolutePosition, color);
 		BaseGuiElement::draw();
+
+		//Pulse red when the player spent influence on this vote and is losing it
+		if(vote !is null && vote.isLosingFor(playerEmpire)) {
+			float pulse = 0.5f + 0.5f * float(sin(frameTime * 6.0));
+			Color glow(0xff0000ff);
+			glow.a = 0x60 + pulse * 0x9f;
+			skin.draw(SS_SubtleGlow, SF_Normal, AbsolutePosition, glow);
+			skin.draw(SS_SubtleGlow, SF_Normal, AbsolutePosition, glow);
+
+			const Font@ ft = skin.getFont(FT_Bold);
+			ft.draw(recti_area(AbsolutePosition.topLeft + vec2i(4, 4), vec2i(66, size.height - 8)),
+				locale::VOTE_LOSING, locale::SHORT_ELLIPSIS, Color(0xff3030ff), 0.5, 1.0);
+		}
 	}
 };
 
@@ -1734,8 +1748,10 @@ class WarCallback : QuestionDialogCallback {
 	}
 
 	void questionCallback(QuestionDialog@ dialog, int answer) {
-		if(answer == QA_Yes)
+		if(answer == QA_Yes) {
+			markOwnWarDeclaration(emp);
 			declareWar(emp);
+		}
 	}
 };
 

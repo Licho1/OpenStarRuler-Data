@@ -1691,6 +1691,34 @@ tidy final class InfluenceVote : Serializable, Savable {
 		return 0;
 	}
 
+	//Side the empire has spent influence on: 1 for, -1 against, 0 none.
+	//Starting the vote counts as support.
+	int getStance(Empire@ emp) const {
+		if(emp is null || !emp.valid)
+			return 0;
+		int vote = empireVotes[emp.index];
+		if(vote > 0)
+			return 1;
+		if(vote < 0)
+			return -1;
+		if(startedBy is emp)
+			return 1;
+		return 0;
+	}
+
+	//True if the empire has spent influence on this vote and the vote
+	//currently goes against its side. A tie counts as failing.
+	bool isLosingFor(Empire@ emp) const {
+		if(!active)
+			return false;
+		int stance = getStance(emp);
+		if(stance > 0)
+			return totalFor <= totalAgainst;
+		if(stance < 0)
+			return totalFor > totalAgainst;
+		return false;
+	}
+
 	uint countPlayed(const InfluenceCardType@ type, Empire@ matchEmpire = null, InfluenceCardSide matchSide = ICS_Both, const Targets@ matchTargets = null) const {
 		uint count = 0;
 		for(uint i = 0, cnt = events.length; i < cnt; ++i) {

@@ -14,6 +14,8 @@ from obj_selection import selectObject;
 from overlays.AnomalyOverlay import AnomalyOverlay;
 from gui import animate_speed, animate_time;
 import hooks;
+import dialogs.QuestionDialog;
+from dialog import addDialog;
 
 import tabs.tabbar;
 import void showInfluenceVote(uint voteId) from "tabs.DiplomacyTab";
@@ -577,6 +579,8 @@ void handle(Notification@ n) {
 	if(sound !is null)
 		sound.play(priority=true);
 
+	checkDiplomacyPopup(n);
+
 	//Check if this notification can be added to any classes
 	for(uint i = 0, cnt = overlay.classes.length; i < cnt; ++i) {
 		NotifyClass@ cls = overlay.classes[i];
@@ -624,6 +628,10 @@ void tick(double time) {
 		unhandled.length = 0;
 	}
 
+	//Watch for new wars and for votes the player is losing
+	updateWarWatch();
+	updateVoteWatch(time);
+
 	//Update positioning of classes
 	updatePositions();
 
@@ -640,6 +648,7 @@ void tick(double time) {
 class VoteDisplay : ClassDisplay {
 	double timer = 0.0;
 	InfluenceVote@ vote;
+	bool losing = false;
 
 	VoteDisplay(Notification@ n) {
 		super(n);
@@ -647,6 +656,7 @@ class VoteDisplay : ClassDisplay {
 		@vote = InfluenceVote();
 		VoteNotification@ vn = cast<VoteNotification>(n);
 		receive(getInfluenceVoteByID(vn.vote.id), vote);
+		losing = vote.isLosingFor(playerEmpire);
 	}
 
 	bool update(NotifyClass@ cls, double time) override {
@@ -656,6 +666,7 @@ class VoteDisplay : ClassDisplay {
 
 			VoteNotification@ vn = cast<VoteNotification>(base);
 			receive(getInfluenceVoteByID(vn.vote.id), vote);
+			losing = vote.isLosingFor(playerEmpire);
 
 			if(!vote.active && base.time + 10.0 < gameTime
 				&& (cls.active.length == 0 || settings::bIconifyNotifications))
@@ -665,11 +676,14 @@ class VoteDisplay : ClassDisplay {
 	}
 
 	string formatDescription() {
+		string desc;
 		if(vote !is null && vote.id != uint(-1)) {
+			if(losing)
+				desc += "\n"+locale::VOTE_LOSING_TT;
 			if(vote.startedBy is defaultEmpire)
-				return "\n[font=Small]"+vote.type.description+"[/font]";
+				desc += "\n[font=Small]"+vote.type.description+"[/font]";
 		}
-		return "";
+		return desc;
 	}
 
 	void draw(NotifyClass@ cls, const recti& iconPos) override {
@@ -713,6 +727,21 @@ class VoteDisplay : ClassDisplay {
 				netStr = "+"+netStr;
 			ft.draw(iconPos, netStr,
 				locale::SHORT_ELLIPSIS, voteColor, 0.75, 0.1);
+
+			//Pulse red when the player spent influence on this vote and is losing it
+			if(losing) {
+				float pulse = 0.5f + 0.5f * float(sin(frameTime * 6.0));
+				Color glow(0xff0000ff);
+				glow.a = 0x60 + pulse * 0x9f;
+				if(!settings::bIconifyNotifications) {
+					recti textBox = cls.getTextArea(cls.rect);
+					cls.skin.draw(SS_SubtleGlow, SF_Normal, textBox.padded(-8, -4), glow);
+					cls.skin.draw(SS_SubtleGlow, SF_Normal, textBox.padded(-8, -4), glow);
+				}
+				spritesheet::Notifications.draw(8, iconPos, glow);
+				ft.draw(iconPos, locale::VOTE_LOSING,
+					locale::SHORT_ELLIPSIS, Color(0xff3030ff), 0.5, 0.5);
+			}
 		}
 	}
 
@@ -831,6 +860,283 @@ ClassDisplay@ createClassDisplay(Notification@ n) {
 		@cls = ClassDisplay(n);
 	return cls;
 }
+
+// {{{ Critical diplomacy popups
+const double WAR_POPUP_DELAY = 1.5;
+const double WAR_NOTIFY_MATCH = 30.0;
+const double OWN_WAR_GRACE = 10.0;
+
+bool warWatchInit = false;
+uint knownHostile = 0;
+uint knownContact = 0;
+array<double> warPendingSince;
+array<double> warNotifiedAt;
+array<double> ownWarAt;
+array<QuestionDialog@> warPopups;
+array<QuestionDialog@> treatyPopups;
+array<int> treatyPopupIds;
+
+void sizeWarState() {
+	uint cnt = getEmpireCount();
+	if(warPendingSince.length == cnt)
+		return;
+	warPendingSince.length = cnt;
+	warNotifiedAt.length = cnt;
+	ownWarAt.length = cnt;
+	warPopups.length = cnt;
+	for(uint i = 0; i < cnt; ++i) {
+		warPendingSince[i] = -1.0;
+		warNotifiedAt[i] = -1000.0;
+		ownWarAt[i] = -1000.0;
+	}
+}
+
+//Called by the diplomacy tab when the player declares war, so the
+//player does not get a popup about their own declaration.
+void markOwnWarDeclaration(Empire@ emp) {
+	if(emp is null || !emp.valid)
+		return;
+	sizeWarState();
+	ownWarAt[emp.index] = frameTime;
+}
+
+void openDiplomacyTab() {
+	Tab@ tb = findTab(TC_Diplomacy);
+	if(tb is null)
+		@tb = newTab(createDiplomacyTab());
+	switchToTab(tb);
+}
+
+class WarPopupCallback : QuestionDialogCallback {
+	void questionCallback(QuestionDialog@ dialog, int answer) {
+		if(answer == 1)
+			openDiplomacyTab();
+	}
+};
+
+void showWarPopup(Empire@ emp, bool declaredByThem) {
+	QuestionDialog@ prev = warPopups[emp.index];
+	if(prev !is null && !prev.Closed)
+		return;
+
+	string text = format(declaredByThem ? locale::POPUP_WAR_DECLARED : locale::POPUP_WAR_STARTED,
+			formatEmpireName(emp));
+	QuestionDialog dlg(locale::POPUP_WAR_TITLE, text, WarPopupCallback(), null);
+	dlg.titleBox.color = Color(0xe00000ff);
+	dlg.addButton(locale::POPUP_OK);
+	dlg.addButton(locale::POPUP_OPEN_DIPLOMACY);
+	addDialog(dlg);
+	@warPopups[emp.index] = dlg;
+}
+
+//Shows a popup whenever the player becomes hostile with an empire
+//they already had contact with. This covers direct declarations and
+//wars started by treaties (for example an alliance leader).
+void updateWarWatch() {
+	Empire@ pl = playerEmpire;
+	if(pl is null || !pl.valid)
+		return;
+	sizeWarState();
+
+	uint contact = pl.ContactMask.value;
+	uint hostile = 0;
+	for(uint i = 0, cnt = getEmpireCount(); i < cnt; ++i) {
+		Empire@ other = getEmpire(i);
+		if(other is null || other is pl || !other.valid || !other.major)
+			continue;
+
+		bool hostileNow = pl.isHostile(other);
+		if(hostileNow)
+			hostile |= other.mask;
+
+		if(!hostileNow) {
+			warPendingSince[i] = -1.0;
+			continue;
+		}
+
+		bool hadContact = knownContact & other.mask != 0;
+		bool wasHostile = knownHostile & other.mask != 0;
+		if(warWatchInit && hadContact && !wasHostile) {
+			if(frameTime - ownWarAt[i] > OWN_WAR_GRACE)
+				warPendingSince[i] = frameTime;
+		}
+
+		//Wait a moment, so the war notification from the server can arrive
+		//and tell us whether they declared war on us.
+		if(warPendingSince[i] >= 0.0 && frameTime - warPendingSince[i] >= WAR_POPUP_DELAY) {
+			warPendingSince[i] = -1.0;
+			showWarPopup(other, frameTime - warNotifiedAt[i] < WAR_NOTIFY_MATCH);
+		}
+	}
+
+	knownHostile = hostile;
+	knownContact = contact;
+	warWatchInit = true;
+}
+
+class TreatyPopupCallback : QuestionDialogCallback {
+	int treatyId;
+	bool permanent;
+
+	TreatyPopupCallback(int id, bool isPermanent) {
+		treatyId = id;
+		permanent = isPermanent;
+	}
+
+	void questionCallback(QuestionDialog@ dialog, int answer) {
+		if(answer == 1) {
+			if(permanent) {
+				question(locale::PERMANENT_PROMPT,
+					locale::JOIN_TREATY, locale::CANCEL,
+					TreatyConfirmCallback(treatyId)).titleBox.color = Color(0xe00000ff);
+			}
+			else {
+				joinTreaty(treatyId);
+			}
+		}
+		else if(answer == 2) {
+			declineTreaty(treatyId);
+		}
+	}
+};
+
+class TreatyConfirmCallback : QuestionDialogCallback {
+	int treatyId;
+
+	TreatyConfirmCallback(int id) {
+		treatyId = id;
+	}
+
+	void questionCallback(QuestionDialog@ dialog, int answer) {
+		if(answer == QA_Yes)
+			joinTreaty(treatyId);
+	}
+};
+
+void showTreatyPopup(TreatyEventNotification@ tn) {
+	int id = int(tn.treaty.id);
+	for(uint i = 0, cnt = treatyPopups.length; i < cnt; ++i) {
+		if(treatyPopups[i].Closed) {
+			treatyPopups.removeAt(i);
+			treatyPopupIds.removeAt(i);
+			--i; --cnt;
+			continue;
+		}
+		if(treatyPopupIds[i] == id)
+			return;
+	}
+
+	bool subjugate = tn.treaty.hasClause("SubjugateClause");
+	string text = format(locale::POPUP_TREATY_FROM, formatEmpireName(tn.empOne));
+	text += "\n\n[font=Medium]"+tn.treaty.name+"[/font]";
+	if(subjugate && tn.treaty.leader !is null && tn.treaty.leader !is playerEmpire)
+		text += "\n\n"+locale::POPUP_VASSAL_WARNING;
+
+	//The first button is the safe choice, so pressing enter does nothing harmful
+	QuestionDialog dlg(locale::POPUP_DIPLOMACY_TITLE, text,
+			TreatyPopupCallback(id, tn.treaty.hasClause("ConstClause")), null);
+	dlg.addButton(locale::POPUP_LATER);
+	dlg.addButton(locale::ACCEPT, colors::Green);
+	dlg.addButton(locale::DECLINE, colors::Red);
+	addDialog(dlg);
+
+	treatyPopups.insertLast(dlg);
+	treatyPopupIds.insertLast(id);
+}
+
+void checkDiplomacyPopup(Notification@ n) {
+	if(playerEmpire is null || !playerEmpire.valid)
+		return;
+
+	if(n.type == NT_WarStatus) {
+		WarStatusNotification@ wn = cast<WarStatusNotification>(n);
+		if(wn !is null && wn.statusType == WST_War && wn.withEmpire !is null && wn.withEmpire.valid) {
+			sizeWarState();
+			warNotifiedAt[wn.withEmpire.index] = frameTime;
+		}
+	}
+	else if(n.type == NT_TreatyEvent) {
+		TreatyEventNotification@ tn = cast<TreatyEventNotification>(n);
+		if(tn is null || tn.eventType != TET_Invite || tn.empTwo !is playerEmpire)
+			return;
+		if(tn.treaty.hasClause("PeaceClause") || tn.treaty.hasClause("SubjugateClause"))
+			showTreatyPopup(tn);
+	}
+}
+// }}}
+// {{{ Losing vote alerts
+const double VOTE_WATCH_INTERVAL = 2.0;
+double voteWatchTimer = 0.0;
+bool voteWatchInit = false;
+InfluenceVote[] watchedVotes;
+array<uint> losingVoteIds;
+
+NotifyClass@ findVoteClass(uint voteId) {
+	for(uint i = 0, cnt = overlay.classes.length; i < cnt; ++i) {
+		NotifyClass@ cls = overlay.classes[i];
+		VoteNotification@ vn = cast<VoteNotification>(cls.base);
+		if(vn !is null && vn.vote.id == voteId)
+			return cls;
+	}
+	return null;
+}
+
+//Make sure a losing vote has a visible notification at the top of the list,
+//even if the player dismissed the notification before.
+void alertLosingVote(InfluenceVote@ vote, bool playSound) {
+	NotifyClass@ cls = findVoteClass(vote.id);
+	if(cls is null) {
+		VoteNotification n;
+		n.time = gameTime;
+		n.vote.id = vote.id;
+		@n.vote.type = vote.type;
+		@n.vote.startedBy = vote.startedBy;
+		n.vote.targets.set(vote.targets);
+
+		@cls = NotifyClass(n);
+		overlay.classes.insertLast(cls);
+		while(overlay.classes.length > uint(settings::dMaxNotifications))
+			overlay.classes[0].dismiss();
+	}
+	else {
+		for(uint i = 0, cnt = overlay.classes.length; i + 1 < cnt; ++i) {
+			if(overlay.classes[i] is cls) {
+				overlay.classes.removeAt(i);
+				overlay.classes.insertLast(cls);
+				break;
+			}
+		}
+	}
+
+	cls.flashes += 6;
+	if(playSound)
+		sound::alert_lostasset.play(priority=true);
+}
+
+void updateVoteWatch(double time) {
+	voteWatchTimer -= time;
+	if(voteWatchTimer > 0.0)
+		return;
+	voteWatchTimer = VOTE_WATCH_INTERVAL;
+
+	if(playerEmpire is null || !playerEmpire.valid)
+		return;
+
+	watchedVotes.syncFrom(getActiveInfluenceVotes());
+
+	array<uint> nowLosing;
+	for(uint i = 0, cnt = watchedVotes.length; i < cnt; ++i) {
+		InfluenceVote@ vote = watchedVotes[i];
+		if(!vote.isLosingFor(playerEmpire))
+			continue;
+		nowLosing.insertLast(vote.id);
+		if(losingVoteIds.find(vote.id) < 0)
+			alertLosingVote(vote, voteWatchInit);
+	}
+	losingVoteIds = nowLosing;
+	voteWatchInit = true;
+}
+// }}}
 
 NotifyOverlay@ overlay;
 double minGameTime = 0.0;
